@@ -117,7 +117,7 @@ docker exec -w /opt/kafka/bin -it kafka bash -c "for topic in \$(./kafka-topics.
 /opt/kafka/bin/kafka-topics.sh --create --topic search-index-1 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic search-index-2 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic search-index-3 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
-
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic search-index-4 --partitions 50 --replication-factor 1 --bootstrap-server kafkaatm:9094
 
 /opt/kafka/bin/kafka-topics.sh --create --topic lead-index-0 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic lead-index-1 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
@@ -249,12 +249,24 @@ scheduler-
 /opt/kafka/bin/kafka-topics.sh --create --topic webhook-event-8 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 
 /opt/kafka/bin/kafka-configs.sh --describe --topic webhook-event-7 --all --bootstrap-server kafka-1:9092
-
+/opt/bitnami/kafka/bin/kafka-configs.sh --describe --topic search-index-1 --all --bootstrap-server kafkaatm:9094
 
 /opt/kafka/bin/kafka-topics.sh --create --topic facebook-0 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic facebook-1 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic facebook-2 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic facebook-3 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
+
+// kakfamain
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic tiktok-0 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic tiktok-1 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic tiktok-2 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic tiktok-3 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+
+// kakfamain
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic whatsapp-0 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic whatsapp-1 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic whatsapp-2 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic whatsapp-3 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 
 /opt/kafka/bin/kafka-topics.sh --create --topic metric-count-log-0 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic metric-count-log-1 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
@@ -305,7 +317,8 @@ $ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --de
 /opt/kafka/bin/kafka-topics.sh --create --topic counter-0 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic counter-1 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic counter-2 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
-/opt/kafka/bin/kafka-topics.sh --create --topic counter-3 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
+/opt/kafka/bin/kafka-topics.sh --create --topic counter-3 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+/opt/kafka/bin/kafka-topics.sh --create --topic counter-4 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 
 
 
@@ -329,6 +342,7 @@ $ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --de
 /opt/kafka/bin/kafka-topics.sh --create --topic workflow-event-7 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic workflow-event-8 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafkaatm:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --list --bootstrap-server kafkaatm:9094
 
 
 /opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name workflow-event-0 --alter --add-config retention.ms=86400000
@@ -362,3 +376,43 @@ $ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --de
 ./kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group automation-2
 ./kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group automation-1
 ./kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group automation-0
+
+
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-0 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-1 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-2 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-3 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-4 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
+
+
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic interpoll --partitions 1 --replication-factor 1 --bootstrap-server kafkaatm:9094
+
+/opt/bitnami/kafka/bin/kafka-topics.sh --list --bootstrap-server kafkaatm:9094
+
+
+/opt/bitnami/kafka/bin/kafka-configs.sh --describe --topic counter-0 --all --bootstrap-server kafkaatm:9094
+
+
+
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic form-submit-0 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic form-submit-1 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic form-submit-2 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
+
+/opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name form-submit-0 --alter --add-config retention.ms=86400000
+/opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name form-submit-1 --alter --add-config retention.ms=86400000
+/opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name form-submit-2 --alter --add-config retention.ms=86400000
+
+
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-0 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-1 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-2 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-3 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-4 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
+
+
+# docker exec -it kafka /bin/sh
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic noti-inbox-0 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic noti-inbox-1 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
+/opt/bitnami/kafka/bin/kafka-topics.sh --create --topic noti-inbox-2 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
+
+/opt/bitnami/kafka/bin/kafka-topics.sh --list --bootstrap-server kafkaatm:9092
