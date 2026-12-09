@@ -1,6 +1,7 @@
 package kafka
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -161,5 +162,89 @@ func TestIsRetriable(t *testing.T) {
 		if got := isRetriable(c.err); got != c.want {
 			t.Errorf("isRetriable(%v) = %v, want %v", c.err, got, c.want)
 		}
+	}
+}
+
+func TestPublishContextReturnsErrors(t *testing.T) {
+	ctx := context.Background()
+
+	prod := &fakeProducer{send: func(int32, *sarama.ProducerMessage) (int32, int64, error) {
+		return -1, -1, sarama.ConfigurationError("Attempt to produce message larger than configured Producer.MaxMessageBytes")
+	}}
+	broker := useFakeProducer(t, prod, nil)
+
+	if _, _, err := PublishContext(ctx, broker, "topic", nil, "k"); err == nil {
+		t.Fatal("expect an error for a nil value")
+	}
+
+	_, _, err := PublishContext(ctx, broker, "topic", "x", "k")
+	var cfgErr sarama.ConfigurationError
+	if !errors.As(err, &cfgErr) {
+		t.Fatalf("expect the sarama ConfigurationError, got %v", err)
+	}
+
+	prod.send = func(int32, *sarama.ProducerMessage) (int32, int64, error) { return -1, -1, sarama.ErrOutOfBrokers }
+	if _, _, err = PublishToPartitionContext(ctx, broker, "topic", "x", 2, "k"); !errors.Is(err, sarama.ErrOutOfBrokers) {
+		t.Fatalf("expect ErrOutOfBrokers after the last attempt, got %v", err)
+	}
+
+	prod.send = func(_ int32, msg *sarama.ProducerMessage) (int32, int64, error) { return msg.Partition, 9, nil }
+	par, offset, err := PublishToPartitionContext(ctx, broker, "topic", "x", 2, "k")
+	if err != nil || par != 2 || offset != 9 {
+		t.Fatalf("expect success, got %d %d %v", par, offset, err)
+	}
+}
+
+func TestPublishContextCancelStopsRetrying(t *testing.T) {
+	prod := &fakeProducer{send: func(int32, *sarama.ProducerMessage) (int32, int64, error) {
+		return -1, -1, sarama.ErrNotLeaderForPartition
+	}}
+	broker := useFakeProducer(t, prod, nil)
+	publishRetryBackoff = time.Hour
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, err := PublishContext(ctx, broker, "topic", "x", "k")
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("cancel must stop the retries, took %s", time.Since(start))
+	}
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, sarama.ErrNotLeaderForPartition) {
+		t.Fatalf("expect deadline and the last send error, got %v", err)
+	}
+}
+
+func TestPublishContextBrokerDown(t *testing.T) {
+	oldNew, oldDelay := newSyncProducer, producerRetryDelay
+	created := &atomic.Int32{}
+	newSyncProducer = func([]string, *sarama.Config) (sarama.SyncProducer, error) {
+		created.Add(1)
+		return nil, sarama.ErrOutOfBrokers
+	}
+	producerRetryDelay = time.Hour
+	t.Cleanup(func() { newSyncProducer, producerRetryDelay = oldNew, oldDelay })
+	broker := fmt.Sprintf("down-%d:9092", fakeBrokerSeq.Add(1))
+
+	// the first caller holds the producer lock while retrying
+	first := make(chan error, 1)
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel1()
+	go func() {
+		_, _, err := PublishContext(ctx1, broker, "topic", "x", "k")
+		first <- err
+	}()
+	waitFor(t, "first producer attempt", func() bool { return created.Load() == 1 })
+
+	// a second caller waiting for the lock must also give up on its own deadline
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel2()
+	start := time.Now()
+	_, _, err := PublishContext(ctx2, broker, "topic", "x", "k")
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("second caller: expect deadline exceeded quickly, got %v after %s", err, time.Since(start))
+	}
+
+	if err := <-first; !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, sarama.ErrOutOfBrokers) {
+		t.Fatalf("first caller: expect deadline and the connection error, got %v", err)
 	}
 }

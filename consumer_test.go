@@ -1,6 +1,7 @@
 package kafka
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"math/rand"
@@ -177,7 +178,9 @@ func publishJobs(topic string, jobchan chan *TestJob, done *sync.WaitGroup) {
 	defer done.Done()
 	for job := range jobchan {
 		b, _ := json.Marshal(job)
-		Publish(testbroker, topic, b, job.Key)
+		if _, _, err := PublishContext(context.Background(), testbroker, topic, b, job.Key); err != nil {
+			panic(err)
+		}
 	}
 }
 

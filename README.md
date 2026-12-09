@@ -16,20 +16,23 @@ go get github.com/subiz/kafka
 ### Publish
 
 ```go
-// partition chosen by hashing the key (a random key is used when omitted)
-partition, offset := kafka.Publish("kafka-1:9092", "user-event-0", msg, userID)
+ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+defer cancel()
+
+// partition chosen by hashing the key (an empty key picks a random partition)
+partition, offset, err := kafka.PublishContext(ctx, "kafka-1:9092", "user-event-0", msg, userID)
 
 // explicit partition
-partition, offset = kafka.PublishToPartition("kafka-1:9092", "user-event-0", msg, 3, userID)
-
-if partition == -1 {
-	// not published: invalid value, non-retriable error or still failing after 10 attempts
+partition, offset, err = kafka.PublishToPartitionContext(ctx, "kafka-1:9092", "user-event-0", msg, 3, userID)
+if err != nil {
+	return err
 }
 ```
 
 - `msg` must be a `proto.Message`, `[]byte` or `string`.
-- One producer is shared per broker (and per mode: hashed / manual partition). If the broker is unreachable, the first `Publish` blocks and keeps retrying until the producer can be created; publishers of other brokers are not blocked.
-- Transient errors are retried up to 10 times, 5 seconds apart. Errors that cannot succeed on retry (message larger than 10MB, invalid partition, ...) fail immediately.
+- One producer is shared per broker (and per mode: hashed / manual partition), created on the first publish. While the broker is unreachable, publishing waits and retries until the producer can be created or `ctx` is done; publishers of other brokers are not blocked.
+- Transient errors are retried up to 10 times, 5 seconds apart, or until `ctx` is done. Errors that cannot succeed on retry (message larger than 10MB, invalid partition, ...) are returned immediately. The returned error wraps the sarama error, so `errors.Is(err, sarama.ErrMessageSizeTooLarge)` and `errors.Is(err, context.DeadlineExceeded)` work.
+- `Publish` and `PublishToPartition` are deprecated: they do the same with no deadline and return `(-1, -1)` instead of an error.
 
 ### Consume
 
