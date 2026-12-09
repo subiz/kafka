@@ -1,61 +1,146 @@
+# kafka
 
-## Install java
+Thin wrapper around [IBM/sarama](https://github.com/IBM/sarama) used by Subiz services to publish to and consume from Kafka.
+
+- **Consume**: consumer group with per-key ordering, parallelism across keys and safe offset commits (only offsets whose message and all previous messages were handled get committed).
+- **Publish**: shared sync producers with retries.
+
+```sh
+go get github.com/subiz/kafka
+```
+
+## Usage
+
+`broker` is a single address or a comma-separated list, e.g. `kafka-1:9092,kafka-2:9092`.
+
+### Publish
+
+```go
+// partition chosen by hashing the key (a random key is used when omitted)
+partition, offset := kafka.Publish("kafka-1:9092", "user-event-0", msg, userID)
+
+// explicit partition
+partition, offset = kafka.PublishToPartition("kafka-1:9092", "user-event-0", msg, 3, userID)
+
+if partition == -1 {
+	// not published: invalid value, non-retriable error or still failing after 10 attempts
+}
+```
+
+- `msg` must be a `proto.Message`, `[]byte` or `string`.
+- One producer is shared per broker (and per mode: hashed / manual partition). If the broker is unreachable, the first `Publish` blocks and keeps retrying until the producer can be created; publishers of other brokers are not blocked.
+- Transient errors are retried up to 10 times, 5 seconds apart. Errors that cannot succeed on retry (message larger than 10MB, invalid partition, ...) fail immediately.
+
+### Consume
+
+```go
+consumer, err := kafka.Consume("kafka-1:9092", "search-1", "user-event-0",
+	func(partition int32, offset int64, data []byte, key string) {
+		// handle the message. The offset is committed when this function returns
+	})
+if err != nil {
+	return err
+}
+defer consumer.Close()
+```
+
+Use `ConsumeAsync` to commit yourself, e.g. when the work finishes in another goroutine:
+
+```go
+consumer, err = kafka.ConsumeAsync(broker, group, topic, func(partition int32, offset int64, data []byte, key string) {
+	go func() {
+		process(data)
+		consumer.Commit(partition, offset)
+	}()
+})
+```
+
+Semantics:
+
+- **At-least-once.** A message may be handled again after a crash, a restart or a rebalance. Handlers must be idempotent.
+- Messages with the **same key are handled one by one, in order**. Different keys are handled concurrently.
+- Messages **without a key** have no ordering guarantee; they are spread over 32 parallel lanes per partition.
+- Offsets are committed every 3 seconds, up to the highest offset such that every message before it has been committed with `Commit`.
+- Alerts (via `log.Track`): `slow-kafka` when a handler runs longer than 5 minutes, `kafka-lag` when the group lags more than 50,000 messages on a partition.
+
+### Kafka version
+
+All clients speak protocol version `sarama.V3_3_1_0` by default. To talk to an older cluster, set it once at startup before the first `Publish` / `Consume`:
+
+```go
+kafka.KafkaVersion = sarama.V2_8_0_0
+```
+
+## Development
+
+Unit tests (no Kafka needed):
+
+```sh
+go test -race -run 'Publish|IsRetriable|SplitBrokers|QueueKey' .
+```
+
+Integration tests need a Kafka broker in a docker container named `kafka`, listening on `127.0.0.1:9092`. Each test creates its own topic with 8 partitions using [`setuptest.sh`](./setuptest.sh).
+
+```sh
+go test -v -timeout 25m -run 'TestConsumer' .
+```
+
+## Ops notes
+
+### Install Java
 ```sh
 sudo apt install openjdk-19-jdk
 update-alternatives --config java
 ```
 
-## Download kafa
-Download the [latest Kafka](https://www.apache.org/dyn/closer.cgi?path=/kafka/3.3.1/kafka_2.13-3.3.1.tgz) release and extract it:
+### Download Kafka
+Download the [Kafka 3.3.1](https://www.apache.org/dyn/closer.cgi?path=/kafka/3.3.1/kafka_2.13-3.3.1.tgz) release and extract it:
 ```sh
-$ wget https://dlcdn.apache.org/kafka/3.3.1/kafka_2.13-3.3.1.tgz
-$ tar -xzf kafka_2.13-3.3.1.tgz
-$ sudo mv kafka_2.13-3.3.1.tgz /opt/
-$ cd /opt/kafka_2.13-3.3.1
+wget https://dlcdn.apache.org/kafka/3.3.1/kafka_2.13-3.3.1.tgz
+tar -xzf kafka_2.13-3.3.1.tgz
+sudo mv kafka_2.13-3.3.1 /opt/kafka
+cd /opt/kafka
 ```
 
-### Install kafka KRaft
-Generate a Cluster UUID
+### Install Kafka KRaft
+Generate a cluster UUID (the current cluster uses `Pyi9Id7fRSWlmId_KU07LQ`):
 ```sh
 KAFKA_CLUSTER_ID="$(bin/kafka-storage.sh random-uuid)"
 ```
-// Pyi9Id7fRSWlmId_KU07LQ
-Format Log Directories
 
+Format log directories:
 ```sh
-$ KAFKA_CLUSTER_ID=Pyi9Id7fRSWlmId_KU07LQ
-$ /opt/kafka/bin/kafka-storage.sh format -t $KAFKA_CLUSTER_ID -c /opt/kafka/config/kraft/server.properties
+KAFKA_CLUSTER_ID=Pyi9Id7fRSWlmId_KU07LQ
+/opt/kafka/bin/kafka-storage.sh format -t $KAFKA_CLUSTER_ID -c /opt/kafka/config/kraft/server.properties
 ```
-Start the Kafka Server
-`
-$ bin/kafka-server-start.sh config/kraft/server.properties
-`
-Once the Kafka server has successfully launched, you will have a basic Kafka environment running and ready to use.
 
-### Config kafka
-Edit `/opt/kafka/config/server.properties`
-Change `broker.id=0` to `broker.id=1`
-Change `num.partitions=1` to `num.partitions=50`
-Add `listeners=PLAINTEXT://kafka-1:9092`
-Add `advertised.listeners=PLAINTEXT://kafka-1:9092`
-
-Also, change the listeners key  `/opt/kafka/config/kraft/server.properties`
-
-`advertised.listeners=PLAINTEXT://kafka-1:9092`
-`log.dirs=/var/log/kraft-combined-logs`
-`num.partitions=50`
-
-### Create service
+Start the Kafka server:
 ```sh
-nano /etc/systemd/system/kafka.service
+bin/kafka-server-start.sh config/kraft/server.properties
 ```
-paste
+
+### Configure Kafka
+Edit `/opt/kafka/config/server.properties`:
+- change `broker.id=0` to `broker.id=1`
+- change `num.partitions=1` to `num.partitions=50`
+- add `listeners=PLAINTEXT://kafka-1:9092`
+- add `advertised.listeners=PLAINTEXT://kafka-1:9092`
+
+Also edit `/opt/kafka/config/kraft/server.properties`:
+```properties
+advertised.listeners=PLAINTEXT://kafka-1:9092
+log.dirs=/var/log/kraft-combined-logs
+num.partitions=50
 ```
+
+### Create a systemd service
+Create `/etc/systemd/system/kafka.service`:
+```ini
 [Service]
 Type=simple
 User=root
 
-ExecStart=/bin/sh -c '/opt/kafka/bin/kafka-server-start.sh /opt/kafka/config/kraft/server.properties > >
+ExecStart=/bin/sh -c '/opt/kafka/bin/kafka-server-start.sh /opt/kafka/config/kraft/server.properties > /opt/kafka/kafka.log 2>&1'
 ExecStop=/opt/kafka/bin/kafka-server-stop.sh
 Restart=on-abnormal
 
@@ -63,56 +148,65 @@ Restart=on-abnormal
 WantedBy=multi-user.target
 ```
 
-Start kafka on start up
+Start Kafka now and on boot:
 ```sh
 systemctl enable kafka
-```
-
-Start kafkaf
-
-```sh
 systemctl start kafka
 ```
 
-### Tesing
-#### Create a topic
+### Testing the broker
+Create a topic:
 ```sh
 /opt/kafka/bin/kafka-topics.sh --create --topic foo --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 ```
-All of Kafka's command line tools have additional options: run the kafka-topics.sh command without any arguments to display usage information. For example, it can also show you details such as the partition count of the new topic:
-```sh
-$ /opt/kafka/bin/kafka-topics.sh --describe --topic quickstart-events --bootstrap-server localhost:9092
-Topic: quickstart-events        TopicId: NPmZHyhbR9y00wMglMH2sg PartitionCount: 1       ReplicationFactor: 1	Configs:
-    Topic: quickstart-events Partition: 0    Leader: 0   Replicas: 0 Isr: 0
-```
-#### Write some event into the topic
 
+Describe a topic (run any `kafka-*.sh` script without arguments to see all options):
 ```sh
-$ /opt/kafka/bin/kafka-console-producer.sh --topic quickstart-events --bootstrap-server localhost:9092
-This is my first event
-This is my second event
+/opt/kafka/bin/kafka-topics.sh --describe --topic quickstart-events --bootstrap-server localhost:9092
 ```
 
-#### Read event
+Write events into the topic:
 ```sh
-$ /opt/kafka/bin/kafka-console-consumer.sh --topic quickstart-events --from-beginning --bootstrap-server localhost:9092
+/opt/kafka/bin/kafka-console-producer.sh --topic quickstart-events --bootstrap-server localhost:9092
 ```
 
-### List topics
+Read events:
+```sh
+/opt/kafka/bin/kafka-console-consumer.sh --topic quickstart-events --from-beginning --bootstrap-server localhost:9092
+```
+
+### Common commands
+List topics:
 ```sh
 /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafka-1:9092
 ```
-#### Inside docker
-List all topics
+
+List all consumer groups:
+```sh
+/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list
+```
+
+Describe a consumer group:
+```sh
+/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group search-1
+```
+
+Inside docker, list all topics:
 ```sh
 docker exec kafka /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server localhost:9092
 ```
-Delete topic prefixed with "test"
+
+Delete all topics prefixed with `test`:
 ```sh
 docker exec -w /opt/kafka/bin -it kafka bash -c "for topic in \$(./kafka-topics.sh --bootstrap-server localhost:9092 --list | grep '^test'); do ./kafka-topics.sh --bootstrap-server localhost:9092 --delete --topic \$topic; done"
 ```
 
+## Production topics
 
+Commands used to create and configure the production topics, kept for reference.
+Check `--bootstrap-server` before re-running one: the commands target both `kafka-1` and `kafkaatm`.
+
+```sh
 /opt/kafka/bin/kafka-topics.sh --create --topic search-index-0 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic search-index-1 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic search-index-2 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
@@ -141,7 +235,6 @@ docker exec -w /opt/kafka/bin -it kafka bash -c "for topic in \$(./kafka-topics.
 /opt/kafka/bin/kafka-topics.sh --create --topic user-index-8 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic user-index-9 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 
-
 /opt/kafka/bin/kafka-topics.sh --create --topic user-updated-0 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic user-updated-1 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic user-updated-2 --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
@@ -161,7 +254,6 @@ docker exec -w /opt/kafka/bin -it kafka bash -c "for topic in \$(./kafka-topics.
 
 /opt/kafka/bin/kafka-topics.sh --create --topic credit-spend-log --partitions 50 --replication-factor 1 --bootstrap-server kafka-1:9092
 
-
 /opt/kafka/bin/kafka-topics.sh --create --topic scheduler-convo-0 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic scheduler-convo-1 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic scheduler-convo-2 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
@@ -171,12 +263,10 @@ docker exec -w /opt/kafka/bin -it kafka bash -c "for topic in \$(./kafka-topics.
 /opt/kafka/bin/kafka-topics.sh --create --topic scheduler-convo-6 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic scheduler-convo-7 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 
-
 /opt/kafka/bin/kafka-topics.sh --create --topic scheduler-task-0 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic scheduler-task-1 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic scheduler-task-2 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic scheduler-task-3 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
-
 
 /opt/kafka/bin/kafka-topics.sh --create --topic ticket-updated-0 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic ticket-updated-1 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
@@ -196,7 +286,6 @@ docker exec -w /opt/kafka/bin -it kafka bash -c "for topic in \$(./kafka-topics.
 /opt/kafka/bin/kafka-topics.sh --create --topic integration-sync-facebook-5 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic integration-sync-facebook-6 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic integration-sync-facebook-7 --partitions 1 --replication-factor 1 --bootstrap-server kafka-1:9092
-
 
 /opt/kafka/bin/kafka-topics.sh --create --topic ticket-0 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic ticket-1 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
@@ -227,7 +316,6 @@ docker exec -w /opt/kafka/bin -it kafka bash -c "for topic in \$(./kafka-topics.
 /opt/kafka/bin/kafka-topics.sh --create --topic send-convo-event-6 --partitions 10 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic send-convo-event-7 --partitions 10 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic send-convo-event-8 --partitions 10 --replication-factor 1 --bootstrap-server kafka-1:9092
-scheduler-
 
 /opt/kafka/bin/kafka-topics.sh --create --topic user-event-0 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic user-event-1 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
@@ -256,13 +344,13 @@ scheduler-
 /opt/kafka/bin/kafka-topics.sh --create --topic facebook-2 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic facebook-3 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 
-// kakfamain
+# kafkamain
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic tiktok-0 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic tiktok-1 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic tiktok-2 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic tiktok-3 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 
-// kakfamain
+# kafkamain
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic whatsapp-0 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic whatsapp-1 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic whatsapp-2 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
@@ -272,17 +360,10 @@ scheduler-
 /opt/kafka/bin/kafka-topics.sh --create --topic metric-count-log-1 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic metric-count-log-2 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic metric-count-log-3 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
-```
 
-#### List all consumer group
-```sh
-$ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list
-```
+/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --list
 
-#### Describe consumber group
-```sh
-$ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group search-1
-```
+/opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group search-1
 
 /opt/kafka/bin/kafka-topics.sh --describe --topic send-convo-event-0 --bootstrap-server localhost:9092
 
@@ -320,18 +401,12 @@ $ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --de
 /opt/kafka/bin/kafka-topics.sh --create --topic counter-3 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 /opt/kafka/bin/kafka-topics.sh --create --topic counter-4 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 
-
-
-
-
-
-
-
-
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic tracking-events --partitions 1 --replication-factor 1 --bootstrap-server kafkaatm:9092
-
+```
 
 ### Create topics in kafkaatm
+
+```sh
 /opt/kafka/bin/kafka-topics.sh --create --topic workflow-event-0 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic workflow-event-1 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/kafka/bin/kafka-topics.sh --create --topic workflow-event-2 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
@@ -344,7 +419,6 @@ $ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --de
 /opt/kafka/bin/kafka-topics.sh --list --bootstrap-server kafkaatm:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --list --bootstrap-server kafkaatm:9094
 
-
 /opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name workflow-event-0 --alter --add-config retention.ms=86400000
 /opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name workflow-event-1 --alter --add-config retention.ms=86400000
 /opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name workflow-event-2 --alter --add-config retention.ms=86400000
@@ -354,7 +428,6 @@ $ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --de
 /opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name workflow-event-6 --alter --add-config retention.ms=86400000
 /opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name workflow-event-7 --alter --add-config retention.ms=86400000
 /opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name workflow-event-8 --alter --add-config retention.ms=86400000
-
 
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic workflow-action-0 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic workflow-action-1 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
@@ -377,22 +450,17 @@ $ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --de
 ./kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group automation-1
 ./kafka-consumer-groups.sh --bootstrap-server localhost:9092 --describe --group automation-0
 
-
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-0 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-1 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-2 --partitions 4 --replication-factor 1 --bootstrap-server kafka-1:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-3 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic counter-4 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9094
 
-
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic interpoll --partitions 1 --replication-factor 1 --bootstrap-server kafkaatm:9094
 
 /opt/bitnami/kafka/bin/kafka-topics.sh --list --bootstrap-server kafkaatm:9094
 
-
 /opt/bitnami/kafka/bin/kafka-configs.sh --describe --topic counter-0 --all --bootstrap-server kafkaatm:9094
-
-
 
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic form-submit-0 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic form-submit-1 --partitions 8 --replication-factor 1 --bootstrap-server kafkaatm:9092
@@ -402,13 +470,11 @@ $ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --de
 /opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name form-submit-1 --alter --add-config retention.ms=86400000
 /opt/bitnami/kafka/bin/kafka-configs.sh --bootstrap-server kafkaatm:9092 --entity-type topics --entity-name form-submit-2 --alter --add-config retention.ms=86400000
 
-
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-0 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-1 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-2 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-3 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic chatbot-event-4 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
-
 
 # docker exec -it kafka /bin/sh
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic noti-inbox-0 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
@@ -416,3 +482,4 @@ $ /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:9092 --de
 /opt/bitnami/kafka/bin/kafka-topics.sh --create --topic noti-inbox-2 --partitions 4 --replication-factor 1 --bootstrap-server kafkaatm:9092
 
 /opt/bitnami/kafka/bin/kafka-topics.sh --list --bootstrap-server kafkaatm:9092
+```

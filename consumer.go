@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/IBM/sarama"
-	"github.com/paulbellamy/ratecounter"
 	"github.com/subiz/executor/v2"
 	"github.com/subiz/log"
 	"github.com/subiz/squasher/v2"
@@ -56,38 +55,25 @@ func (me *Consumer) CloseAsync() {
 
 // return max number of uncommit kafka messages for all partitions in a topic
 func getConsumerGroupLag(broker, consumerGroup, topic string) (int, error) {
-	config := sarama.NewConfig()
-	config.Version = sarama.V3_3_1_0
-	config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}
-	//  config.Consumer.Return.Errors = true
-	config.Consumer.Offsets.Initial = sarama.OffsetOldest
-	config.Admin.Timeout = 10 * time.Second
-
-	client, err := sarama.NewClient([]string{broker}, config)
+	client, err := sarama.NewClient(splitBrokers(broker), newConsumerConfig())
 	if err != nil {
 		return 0, err
 	}
+	// closing the admin also closes the client
+	admin, err := sarama.NewClusterAdminFromClient(client)
+	if err != nil {
+		client.Close()
+		return 0, err
+	}
+	defer admin.Close()
+
 	partitions, err := client.Partitions(topic)
 	if err != nil {
-		client.Close()
 		return 0, err
 	}
-
 	if len(partitions) == 0 {
-		client.Close()
 		return 0, nil
 	}
-
-	admin, err := sarama.NewClusterAdmin([]string{broker}, config)
-	if err != nil {
-		client.Close()
-		return 0, err
-	}
-
-	defer func() {
-		client.Close()
-		admin.Close()
-	}()
 
 	topicParts := map[string][]int32{topic: partitions}
 	groupOffsets, err := admin.ListConsumerGroupOffsets(consumerGroup, topicParts)
@@ -103,8 +89,10 @@ func getConsumerGroupLag(broker, consumerGroup, topic string) (int, error) {
 			continue
 		}
 
-		block := groupOffsets.GetBlock(topic, partition)
-		groupOffset := block.Offset
+		groupOffset := int64(-1)
+		if block := groupOffsets.GetBlock(topic, partition); block != nil {
+			groupOffset = block.Offset
+		}
 
 		var partitionLag int64
 		// when a consumer group is first created, the offset is -1
@@ -131,6 +119,21 @@ func getConsumerGroupLag(broker, consumerGroup, topic string) (int, error) {
 	return int(maxLag), nil
 }
 
+// keylessLanes is the number of parallel lanes per partition for messages
+// without a key. Those messages have no ordering requirement, so they are
+// spread over several lanes instead of all being queued behind key "".
+const keylessLanes = 32
+
+// queueKey returns the executor key of message: messages with the same key are
+// handled one by one, in order.
+func queueKey(message *sarama.ConsumerMessage) string {
+	if len(message.Key) > 0 {
+		return string(message.Key)
+	}
+	lane := message.Offset % keylessLanes
+	return "\x00nokey." + strconv.Itoa(int(message.Partition)) + "." + strconv.Itoa(int(lane))
+}
+
 func ConsumeAsync(broker, consumerGroup, topic string, handleFunc HandlerFunc) (*Consumer, error) {
 	mainconsumer := &Consumer{topic: topic}
 	dead := false
@@ -143,14 +146,9 @@ func ConsumeAsync(broker, consumerGroup, topic string, handleFunc HandlerFunc) (
 	if topic == "" {
 		return nil, log.EMissingId("topic")
 	}
-	config := sarama.NewConfig()
-	config.Version = sarama.V3_3_1_0
-	config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}
-	//  config.Consumer.Return.Errors = true
-	config.Consumer.Offsets.Initial = sarama.OffsetOldest
-	config.Admin.Timeout = 10 * time.Second
-
-	pclient, err := sarama.NewClient([]string{broker}, config)
+	brokers := splitBrokers(broker)
+	config := newConsumerConfig()
+	pclient, err := sarama.NewClient(brokers, config)
 	if err != nil {
 		return nil, err
 	}
@@ -165,12 +163,12 @@ func ConsumeAsync(broker, consumerGroup, topic string, handleFunc HandlerFunc) (
 
 	lastCommitOffsets := make([]int64, NPartition)
 	commitOffsets := make([]int64, NPartition)
-	counter := ratecounter.NewRateCounter(1 * time.Minute)
 
 	lock := &sync.Mutex{}
 	_slowTrackM := map[string]int64{}
 
-	queue := executor.New(func(key string, payloads []any) {
+	// payloads sharing the same queue key are handled sequentially, see queueKey
+	queue := executor.New(func(_ string, payloads []any) {
 		if dead {
 			return
 		}
@@ -178,7 +176,6 @@ func ConsumeAsync(broker, consumerGroup, topic string, handleFunc HandlerFunc) (
 		for _, payload := range payloads {
 			message := payload.(*sarama.ConsumerMessage)
 			sq := squashers[int(message.Partition)]
-			counter.Incr(1)
 
 			if sq.Check(message.Offset) {
 				continue // already consumed
@@ -190,7 +187,7 @@ func ConsumeAsync(broker, consumerGroup, topic string, handleFunc HandlerFunc) (
 			_slowTrackM[pk] = now
 			lock.Unlock()
 
-			handleFunc(message.Partition, message.Offset, message.Value, key)
+			handleFunc(message.Partition, message.Offset, message.Value, string(message.Key))
 
 			lock.Lock()
 			delete(_slowTrackM, pk)
@@ -198,17 +195,16 @@ func ConsumeAsync(broker, consumerGroup, topic string, handleFunc HandlerFunc) (
 		}
 	})
 
-	con := newConsumer2(func(key string, payload any) {
-		message := payload.(*sarama.ConsumerMessage)
+	con := newConsumer2(func(message *sarama.ConsumerMessage) {
 		if sq := squashers[int(message.Partition)]; sq == nil {
 			sq = squasher.NewSquasher()
 			squashers[message.Partition] = sq
 			sq.Init(message.Offset)
 		}
-		queue.Add(key, payload)
+		queue.Add(queueKey(message), message)
 	})
 
-	client, err := sarama.NewConsumerGroup([]string{broker}, consumerGroup, config)
+	client, err := sarama.NewConsumerGroup(brokers, consumerGroup, config)
 	if err != nil {
 		return nil, err
 	}
@@ -289,22 +285,22 @@ func ConsumeAsync(broker, consumerGroup, topic string, handleFunc HandlerFunc) (
 					log.Track(context.Background(), "slow-kafka", "topic", topic, "consumer-group", consumerGroup, "partition.offset", k, "sec", dur/1000)
 				}
 
-				// log.Info("subiz", "KAFKARATE", topic, counter.Rate(), "msg/sec")
 				for partition, offset := range mycommitOffsets {
 					if lastCommitOffsets[partition] >= offset {
 						continue
 					}
-					// fmt.Println("MARKED", consumerGroup, topic, int32(partition), offset)
 					con.MarkOffset(topic, int32(partition), offset)
 					lastCommitOffsets[partition] = offset
 				}
 			case <-sigterm:
 				dead = true
+				queue.Shutdown()
 				cancel()
 				client.Close()
 				panic("FORCEEXIT")
 			case <-closechan:
 				dead = true
+				queue.Shutdown()
 				cancel()
 				client.Close()
 				return
@@ -316,11 +312,11 @@ func ConsumeAsync(broker, consumerGroup, topic string, handleFunc HandlerFunc) (
 
 // Consumer represents a Sarama consumer group consumer
 type consumer2 struct {
-	handler func(key string, value any)
+	handler func(message *sarama.ConsumerMessage)
 	session sarama.ConsumerGroupSession
 }
 
-func newConsumer2(handler func(key string, value any)) *consumer2 {
+func newConsumer2(handler func(message *sarama.ConsumerMessage)) *consumer2 {
 	return &consumer2{handler: handler}
 }
 
@@ -345,7 +341,7 @@ func (me *consumer2) ConsumeClaim(session sarama.ConsumerGroupSession, claim sar
 			if !more {
 				return nil
 			}
-			me.handler(string(message.Key), message)
+			me.handler(message)
 		// Should return when `session.Context()` is done.
 		// If not, will raise `ErrRebalanceInProgress` or `read tcp <ip>:<port>: i/o timeout` when kafka rebalance. see:
 		// https://github.com/Shopify/sarama/issues/1192

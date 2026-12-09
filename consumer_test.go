@@ -74,6 +74,7 @@ func NewJobGenerator(idprefix string, totalJobs, totalKeys int) chan *TestJob {
 	}
 
 	go func() {
+		defer close(ch)
 		for i := range totalJobs {
 			time.Sleep(2 * time.Millisecond)
 			num := rand.Intn(totalKeys)
@@ -98,56 +99,112 @@ func SetupConsumerTest() string {
 	return topic
 }
 
-func makeSureConsumedAllMessages(t *testing.T, topic, consumergroup string) {
-	config := sarama.NewConfig()
-	config.Version = sarama.V3_3_1_0
-	config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}
-	//  config.Consumer.Return.Errors = true
-	config.Consumer.Offsets.Initial = sarama.OffsetOldest
-
-	// 1. find number of partitions
-	pclient, err := sarama.NewClient([]string{testbroker}, config)
+// committedOffsets returns, for every partition of topic, the latest offset
+// and the offset committed by consumergroup.
+func committedOffsets(topic, consumergroup string) (latest, committed map[int32]int64, err error) {
+	client, err := sarama.NewClient([]string{testbroker}, newConsumerConfig())
 	if err != nil {
-		panic(err)
+		return nil, nil, err
 	}
-	latestOffsetM := map[int32]int64{}
-	partitions, err := pclient.Partitions(topic)
+	admin, err := sarama.NewClusterAdminFromClient(client) // admin.Close closes client too
+	if err != nil {
+		client.Close()
+		return nil, nil, err
+	}
+	defer admin.Close()
+
+	partitions, err := client.Partitions(topic)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	latest = map[int32]int64{}
 	for _, partition := range partitions {
-		latestOffset, err := pclient.GetOffset(topic, partition, sarama.OffsetNewest)
+		offset, err := client.GetOffset(topic, partition, sarama.OffsetNewest)
 		if err != nil {
-			panic(err)
+			return nil, nil, err
 		}
-		latestOffsetM[partition] = latestOffset
+		latest[partition] = offset
 	}
 
+	groupOffsets, err := admin.ListConsumerGroupOffsets(consumergroup, map[string][]int32{topic: partitions})
 	if err != nil {
-		panic(err)
+		return nil, nil, err
 	}
-	defer pclient.Close()
-
-	admin, err := sarama.NewClusterAdminFromClient(pclient)
-	if err != nil {
-		panic(err)
-	}
-	defer admin.Close() // Ensure the admin client is closed
-
-	topicPartitions := map[string][]int32{
-		topic: partitions,
-	}
-	groupOffsets, err := admin.ListConsumerGroupOffsets(consumergroup, topicPartitions)
-	if err != nil {
-		panic(err)
-	}
-
-	consumerOffsetM := map[int32]int64{}
+	committed = map[int32]int64{}
 	for _, partition := range partitions {
-		block := groupOffsets.GetBlock(topic, partition)
-		consumerOffsetM[partition] = block.Offset
+		committed[partition] = -1
+		if block := groupOffsets.GetBlock(topic, partition); block != nil {
+			committed[partition] = block.Offset
+		}
 	}
-	time.Sleep(20 * time.Second)
-	for _, partition := range partitions {
-		if consumerOffsetM[partition] != latestOffsetM[partition] {
-			t.Errorf("MISSING OFFSET OF PARTITION %d. Expect %d, got %d", partition, latestOffsetM[partition], consumerOffsetM[partition])
+	return latest, committed, nil
+}
+
+// makeSureConsumedAllMessages waits (up to timeout) until consumergroup has
+// committed every message of topic, then reports the partitions that lag.
+func makeSureConsumedAllMessages(t *testing.T, topic, consumergroup string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		latest, committed, err := committedOffsets(topic, consumergroup)
+		if err != nil {
+			t.Fatalf("cannot read offsets: %v", err)
+		}
+
+		var missing []string
+		for partition, offset := range latest {
+			if committed[partition] != offset {
+				missing = append(missing, fmt.Sprintf("partition %d: expect %d, got %d", partition, offset, committed[partition]))
+			}
+		}
+		if len(missing) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			for _, m := range missing {
+				t.Errorf("MISSING OFFSET OF %s", m)
+			}
+			return
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// publishJobs publishes all jobs from the generator to topic and marks done
+// when it is finished.
+func publishJobs(topic string, jobchan chan *TestJob, done *sync.WaitGroup) {
+	defer done.Done()
+	for job := range jobchan {
+		b, _ := json.Marshal(job)
+		Publish(testbroker, topic, b, job.Key)
+	}
+}
+
+func newJobHandler(handlerf func(string, any)) HandlerFunc {
+	return func(partition int32, offset int64, data []byte, key string) {
+		job := &TestJob{}
+		json.Unmarshal(data, job)
+		handlerf(key, job)
+	}
+}
+
+// waitAllJobs blocks until the handler has seen totalJobs distinct jobs.
+func waitAllJobs(t *testing.T, statf func() *TestHandler, totalJobs int, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for {
+		time.Sleep(5 * time.Second)
+		status := statf()
+		status.Lock()
+		dup, calls, jobs := status.DupCount, status.TotalCalls, status.TotalJobs
+		status.Unlock()
+		fmt.Println("PROGRESS", "DUP", dup, "TOTAL CALLS", calls, "TOTALJOB", jobs)
+		if jobs == totalJobs {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout: handled %d/%d jobs", jobs, totalJobs)
 		}
 	}
 }
@@ -155,126 +212,76 @@ func makeSureConsumedAllMessages(t *testing.T, topic, consumergroup string) {
 func TestConsumerNormal(t *testing.T) {
 	topic := SetupConsumerTest()
 	consumergroup := "consumer1"
+	totalRandomJobs, totalHotJobs := 10_000, 2_000
 
-	var totalRandomJobs = 10000
-	var totalHotJobs = 2000
-
-	go func() {
-		jobchan := NewJobGenerator("normal", totalRandomJobs, totalRandomJobs/10)
-		for job := range jobchan {
-			b, _ := json.Marshal(job)
-			Publish(testbroker, topic, b, job.Key)
-		}
-	}()
-
-	// hot key
-	go func() {
-		jobchan := NewJobGenerator("hot", totalHotJobs, totalHotJobs/500)
-		for job := range jobchan {
-			b, _ := json.Marshal(job)
-			Publish(testbroker, topic, b, job.Key)
-		}
-	}()
+	published := &sync.WaitGroup{}
+	published.Add(2)
+	go publishJobs(topic, NewJobGenerator("normal", totalRandomJobs, totalRandomJobs/10), published)
+	go publishJobs(topic, NewJobGenerator("hot", totalHotJobs, totalHotJobs/500), published) // hot keys
 
 	handlerf, statf := NewTestHandler()
-	var consumer *Consumer
-	go func() {
-		var err error
-		consumer, err = Consume(testbroker, "consumer1", topic, func(partition int32, offset int64, data []byte, key string) {
-			job := &TestJob{}
-			json.Unmarshal(data, job)
-			handlerf(key, job)
-		})
-		if err != nil {
-			panic(err)
-		}
-	}()
-
-	for {
-		time.Sleep(5000 * time.Millisecond)
-		status := statf()
-		fmt.Println("PROGRESS", "DUP", status.DupCount, "TOTAL CALLS", status.TotalCalls, "TOTALJOB", status.TotalJobs)
-		if status.TotalJobs == totalRandomJobs+totalHotJobs {
-			time.Sleep(20 * time.Second) // wait for commit
-			break                        // done
-		}
+	consumer, err := Consume(testbroker, consumergroup, topic, newJobHandler(handlerf))
+	if err != nil {
+		t.Fatal(err)
 	}
+	defer consumer.CloseAsync()
 
-	consumer.CloseAsync()
-	makeSureConsumedAllMessages(t, topic, consumergroup)
+	published.Wait()
+	waitAllJobs(t, statf, totalRandomJobs+totalHotJobs, 5*time.Minute)
+	makeSureConsumedAllMessages(t, topic, consumergroup, time.Minute)
 }
 
+// TestConsumerCrashingConsumer stops the consumer at random moments while it
+// is busy and starts a new one, one consumer at a time. Every message must
+// still be handled (duplicates are allowed) and committed in the end.
 func TestConsumerCrashingConsumer(t *testing.T) {
-	done := false
 	topic := SetupConsumerTest()
 	consumergroup := "consumer1"
-	var totalRandomJobs = 10_000
-	var totalHotJobs = 200
-	lock := &sync.Mutex{}
-	publishcount := 0
-	go func() {
-		jobchan := NewJobGenerator("normal", totalRandomJobs, totalRandomJobs/10)
-		for msg := range jobchan {
-			b, _ := json.Marshal(msg)
-			Publish(testbroker, topic, b, msg.Key)
-			lock.Lock()
-			publishcount++
-			lock.Unlock()
-		}
-	}()
+	totalRandomJobs, totalHotJobs := 10_000, 200
 
-	// hot key
-	go func() {
-		jobchan := NewJobGenerator("hot", totalHotJobs, totalHotJobs/500)
-		for msg := range jobchan {
-			b, _ := json.Marshal(msg)
-			Publish(testbroker, topic, b, msg.Key)
-			lock.Lock()
-			publishcount++
-			lock.Unlock()
-		}
-	}()
+	published := &sync.WaitGroup{}
+	published.Add(2)
+	go publishJobs(topic, NewJobGenerator("normal", totalRandomJobs, totalRandomJobs/10), published)
+	go publishJobs(topic, NewJobGenerator("hot", totalHotJobs, totalHotJobs/500), published) // hot keys
 
 	handlerf, statf := NewTestHandler()
-	recv := 0
-
-	var consumer *Consumer
+	stop := make(chan struct{})
+	lastConsumer := make(chan *Consumer, 1)
+	restarts := 0
 	go func() {
-		for !done {
-			time.Sleep(22 * time.Second)
-			consumer.CloseAsync()
-		}
-	}()
-
-	go func() {
-		for !done {
-			var err error
-			consumer, err = Consume(testbroker, consumergroup, topic, func(partition int32, offset int64, data []byte, key string) {
-				lock.Lock()
-				recv++
-				lock.Unlock()
-				job := &TestJob{}
-				json.Unmarshal(data, job)
-				handlerf(key, job)
-			})
+		for {
+			consumer, err := Consume(testbroker, consumergroup, topic, newJobHandler(handlerf))
 			if err != nil {
-				panic(err)
+				t.Error(err)
+				close(lastConsumer)
+				return
 			}
-			fmt.Println("CRASHED", "RESTART IN 10sec...")
-			time.Sleep(10 * time.Second)
+
+			select {
+			case <-stop: // keep the last consumer alive so it can commit
+				lastConsumer <- consumer
+				return
+			case <-time.After(time.Duration(5+rand.Intn(10)) * time.Second):
+			}
+
+			restarts++
+			fmt.Println("CRASHED", restarts, "RESTART IN 2sec...")
+			consumer.Close()
+			time.Sleep(2 * time.Second)
 		}
 	}()
 
-	for {
-		time.Sleep(5000 * time.Millisecond)
-		status := statf()
-		fmt.Println("PROGRESS", "DUP", status.DupCount, "TOTAL CALLS", status.TotalCalls, "TOTALJOB", status.TotalJobs, "PUBLISHED", publishcount, recv)
-		if status.TotalJobs == totalRandomJobs+totalHotJobs {
-			time.Sleep(20 * time.Second) // wait for commit
-			break                        // done
-		}
+	published.Wait()
+	waitAllJobs(t, statf, totalRandomJobs+totalHotJobs, 10*time.Minute)
+	close(stop)
+	consumer := <-lastConsumer
+	if consumer == nil {
+		return
 	}
-	consumer.CloseAsync()
-	done = true
-	makeSureConsumedAllMessages(t, topic, consumergroup)
+	defer consumer.CloseAsync()
+
+	if restarts == 0 {
+		t.Error("consumer was never restarted, the test did not exercise anything")
+	}
+	makeSureConsumedAllMessages(t, topic, consumergroup, time.Minute)
 }

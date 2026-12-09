@@ -1,100 +1,98 @@
 package kafka
 
 import (
-	"fmt"
-	"log"
+	"errors"
 	"strconv"
 	"sync"
 	"time"
 
 	"github.com/IBM/sarama"
+	"github.com/subiz/log"
 	"google.golang.org/protobuf/proto"
 )
 
-var producerM = map[string]sarama.SyncProducer{}
-var hashedproducerM = map[string]sarama.SyncProducer{}
+const publishMaxAttempts = 10
 
-var lock = &sync.Mutex{}
+// variables so tests can shorten the delays and fake the producer
+var (
+	publishRetryBackoff = 5 * time.Second
+	producerRetryDelay  = 5 * time.Second
+	newSyncProducer     = sarama.NewSyncProducer
+)
 
-func prepareProducer(broker string, par int) sarama.SyncProducer {
-	var prod sarama.SyncProducer
-	if par == -1 {
-		prod = hashedproducerM[broker]
-	} else {
-		prod = producerM[broker]
-	}
-
-	if prod != nil {
-		return prod
-	}
-
-	lock.Lock()
-	defer lock.Unlock()
-
-	config := sarama.NewConfig()
-	config.Producer.Return.Successes = true
-	config.Producer.Return.Errors = true
-	config.Producer.MaxMessageBytes = 10 * 1024 * 1024
-	config.Producer.Retry.Max = 10
-	var pM map[string]sarama.SyncProducer
-	if par == -1 {
-		config.Producer.Partitioner = sarama.NewHashPartitioner
-		pM = hashedproducerM
-	} else {
-		config.Producer.Partitioner = sarama.NewManualPartitioner
-		pM = producerM
-	}
-
-	producer, err := sarama.NewSyncProducer([]string{broker}, config)
-	for err != nil {
-		log.Println("can't create sync producer to ", broker, "retries in 5 sec", err)
-		time.Sleep(5 * time.Second)
-		producer, err = sarama.NewSyncProducer([]string{broker}, config)
-	}
-
-	newpM := map[string]sarama.SyncProducer{}
-	for k, v := range pM {
-		newpM[k] = v
-	}
-	newpM[broker] = producer
-
-	if par == -1 {
-		hashedproducerM = newpM
-	} else {
-		producerM = newpM
-	}
-	return producer
+// producerEntry holds one lazily-created producer. Each entry has its own
+// lock, so a broker that is down only blocks publishers of that broker.
+type producerEntry struct {
+	mu   sync.Mutex
+	prod sarama.SyncProducer
 }
 
-func prepareMsg(topic string, data interface{}, par int32, key string) *sarama.ProducerMessage {
-	var value []byte
-	if data == nil {
-		log.Println("value is nil")
-		return nil
+// producers maps "<mode>|<broker>" -> *producerEntry
+var producers sync.Map
+
+// getProducer returns the shared sync producer for broker (one address or a
+// comma-separated list). hashed producers pick the partition from the message
+// key, the others use msg.Partition.
+// It blocks (retrying) until the producer can be created.
+func getProducer(broker string, hashed bool) sarama.SyncProducer {
+	key := "manual|" + broker
+	if hashed {
+		key = "hash|" + broker
+	}
+	v, _ := producers.LoadOrStore(key, &producerEntry{})
+	entry := v.(*producerEntry)
+
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if entry.prod != nil {
+		return entry.prod
 	}
 
-	var err error
-	switch data := data.(type) {
-	case proto.Message:
-		value, err = proto.Marshal(data)
-		if err != nil {
-			return nil
+	config := newProducerConfig(hashed)
+	for {
+		producer, err := newSyncProducer(splitBrokers(broker), config)
+		if err == nil {
+			entry.prod = producer
+			return producer
 		}
-	case []byte:
-		value = data
-	case string:
-		value = []byte(data)
-	default:
-		log.Println("value should be type of proto.Message, []byte or string")
-		return nil
+		log.Err("subiz", err, "msg", "cannot create kafka sync producer, retry in 5 sec", "broker", broker)
+		time.Sleep(producerRetryDelay)
 	}
+}
 
-	return &sarama.ProducerMessage{
-		Topic:     topic,
-		Partition: par,
-		Key:       sarama.StringEncoder(key),
-		Value:     sarama.ByteEncoder(value),
+// encodeValue converts data to the raw message value.
+func encodeValue(data any) ([]byte, error) {
+	switch data := data.(type) {
+	case nil:
+		return nil, errors.New("kafka: value is nil")
+	case proto.Message:
+		return proto.Marshal(data)
+	case []byte:
+		return data, nil
+	case string:
+		return []byte(data), nil
+	default:
+		return nil, errors.New("kafka: value should be type of proto.Message, []byte or string")
 	}
+}
+
+// isRetriable tells whether sending the same message again may succeed.
+func isRetriable(err error) bool {
+	var cfgErr sarama.ConfigurationError
+	if errors.As(err, &cfgErr) { // e.g. message larger than Producer.MaxMessageBytes
+		return false
+	}
+	var encErr sarama.PacketEncodingError
+	if errors.As(err, &encErr) {
+		return false
+	}
+	if errors.Is(err, sarama.ErrInvalidPartition) ||
+		errors.Is(err, sarama.ErrMessageSizeTooLarge) ||
+		errors.Is(err, sarama.ErrInvalidMessage) ||
+		errors.Is(err, sarama.ErrInvalidTopic) {
+		return false
+	}
+	return true
 }
 
 func Publish(broker string, topic string, data interface{}, keys ...string) (int32, int64) {
@@ -108,32 +106,34 @@ func Publish(broker string, topic string, data interface{}, keys ...string) (int
 	return PublishToPartition(broker, topic, data, -1, key)
 }
 
+// PublishToPartition sends data to the given partition of topic, or picks the
+// partition by hashing key when par is -1. It returns (-1, -1) on failure.
 func PublishToPartition(broker, topic string, data interface{}, par int32, key string) (int32, int64) {
-	prod := prepareProducer(broker, int(par))
-	msg := prepareMsg(topic, data, par, key)
-	if msg == nil {
-		log.Println("no publish")
+	value, err := encodeValue(data)
+	if err != nil {
+		log.Err("subiz", err, "msg", "invalid kafka message, not published", "topic", topic, "partition", par, "key", key)
 		return -1, -1
 	}
 
-	for i := 0; i < 10; i++ {
+	prod := getProducer(broker, par == -1)
+	for attempt := 1; ; attempt++ {
+		// use a fresh message for each attempt, sarama keeps internal state in it
+		msg := &sarama.ProducerMessage{
+			Topic:     topic,
+			Partition: par,
+			Key:       sarama.StringEncoder(key),
+			Value:     sarama.ByteEncoder(value),
+		}
 		partition, offset, err := prod.SendMessage(msg)
 		if err == nil {
 			return partition, offset
 		}
 
-		d := fmt.Sprintf("%v", data)
-		if len(d) > 5000 {
-			d = d[len(d)-4000:]
+		retriable := isRetriable(err)
+		log.Err("subiz", err, "msg", "unable to publish kafka message", "topic", topic, "partition", par, "key", key, "size", len(value), "attempt", attempt, "retriable", retriable)
+		if !retriable || attempt >= publishMaxAttempts {
+			return -1, -1
 		}
-		log.Printf("unable to publish message, topic: %s, partition %d, key %s, data: %s %v\n", topic, par, key, d, err)
-		if err.Error() == sarama.ErrInvalidPartition.Error() ||
-			err.Error() == sarama.ErrMessageSizeTooLarge.Error() {
-			break
-		}
-
-		log.Println("retrying after 5sec")
-		time.Sleep(5 * time.Second)
+		time.Sleep(publishRetryBackoff)
 	}
-	return -1, -1
 }
