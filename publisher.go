@@ -32,14 +32,59 @@ type producerEntry struct {
 // producers maps "<mode>|<broker>" -> *producerEntry
 var producers sync.Map
 
+// PublishOption changes how PublishContext and PublishToPartitionContext
+// send a message.
+type PublishOption func(*publishOptions)
+
+type publishOptions struct {
+	durable  bool
+	attempts int // 0: the defaults, see MaxAttempts
+}
+
+// Durable waits until every in-sync replica has written the message
+// (acks=all) and uses an idempotent producer, so a retry inside sarama cannot
+// write the message twice. Use it for data that must not be lost, such as what
+// customers submit. Each send then waits for the replication, and the producer
+// keeps one request in flight per broker, so do not use it for high-volume
+// topics that can afford to lose a message.
+//
+// Durable messages go through their own producer, separate from the default
+// one of the same broker.
+func Durable() PublishOption {
+	return func(o *publishOptions) { o.durable = true }
+}
+
+// MaxAttempts limits how many times creating the producer and sending the
+// message are tried before the error is returned; n below 1 counts as 1.
+// MaxAttempts(1) fails fast: nothing is tried again at this level, which suits
+// a request handler that answers 503 and lets its client retry. Sarama still
+// retries a send internally (Producer.Retry.Max, 100ms apart), for example
+// while a partition changes leader.
+//
+// Without it, a send is tried 10 times, 5 seconds apart, and creating the
+// producer is retried every 5 seconds until ctx is done.
+func MaxAttempts(n int) PublishOption {
+	return func(o *publishOptions) { o.attempts = max(n, 1) }
+}
+
+type producerResult struct {
+	prod sarama.SyncProducer
+	err  error
+}
+
 // getProducer returns the shared sync producer for broker (one address or a
 // comma-separated list). hashed producers pick the partition from the message
-// key, the others use msg.Partition.
-// It retries until the producer can be created or ctx is done.
-func getProducer(ctx context.Context, broker string, hashed bool) (sarama.SyncProducer, error) {
+// key, the others use msg.Partition. durable producers use acks=all and are
+// idempotent.
+// It retries until the producer can be created, ctx is done, or attempts
+// (when above 0) creations failed.
+func getProducer(ctx context.Context, broker string, hashed, durable bool, attempts int) (sarama.SyncProducer, error) {
 	key := "manual|" + broker
 	if hashed {
 		key = "hash|" + broker
+	}
+	if durable {
+		key = "durable-" + key
 	}
 	v, ok := producers.Load(key)
 	if !ok {
@@ -47,27 +92,49 @@ func getProducer(ctx context.Context, broker string, hashed bool) (sarama.SyncPr
 	}
 	entry := v.(*producerEntry)
 
-	select {
-	case entry.sem <- struct{}{}:
-	case <-ctx.Done():
-		return nil, fmt.Errorf("kafka: waiting for the producer of %s: %w", broker, context.Cause(ctx))
-	}
-	defer func() { <-entry.sem }()
-	if entry.prod != nil {
-		return entry.prod, nil
-	}
-
-	config := newProducerConfig(hashed)
-	for {
-		producer, err := newSyncProducer(splitBrokers(broker), config)
-		if err == nil {
-			entry.prod = producer
-			return producer, nil
+	config := newProducerConfig(hashed, durable)
+	for attempt := 1; ; attempt++ {
+		select {
+		case entry.sem <- struct{}{}:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("kafka: waiting for the producer of %s: %w", broker, context.Cause(ctx))
 		}
-		log.Err("subiz", err, "msg", "cannot create kafka sync producer, retry in 5 sec", "broker", broker)
+		if entry.prod != nil {
+			prod := entry.prod
+			<-entry.sem
+			return prod, nil
+		}
+
+		// sarama does not take a context and can dial for a long time, so the
+		// producer is created in the background: it keeps the lock until it
+		// finishes and stores the producer for the next publisher, even when
+		// this caller has given up.
+		done := make(chan producerResult, 1)
+		go func() {
+			defer func() { <-entry.sem }()
+			prod, err := newSyncProducer(splitBrokers(broker), config)
+			if err == nil {
+				entry.prod = prod
+			}
+			done <- producerResult{prod, err}
+		}()
+
+		var res producerResult
+		select {
+		case res = <-done:
+		case <-ctx.Done():
+			return nil, fmt.Errorf("kafka: creating the producer of %s: %w", broker, context.Cause(ctx))
+		}
+		if res.err == nil {
+			return res.prod, nil
+		}
+		log.Err("subiz", res.err, "msg", "cannot create kafka sync producer", "broker", broker, "attempt", attempt)
+		if attempts > 0 && attempt >= attempts {
+			return nil, fmt.Errorf("kafka: cannot create producer for %s: giving up after %d attempts: %w", broker, attempt, res.err)
+		}
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("kafka: cannot create producer for %s: %w", broker, errors.Join(context.Cause(ctx), err))
+			return nil, fmt.Errorf("kafka: cannot create producer for %s: %w", broker, errors.Join(context.Cause(ctx), res.err))
 		case <-time.After(producerRetryDelay):
 		}
 	}
@@ -111,26 +178,39 @@ func isRetriable(err error) bool {
 // PublishContext sends data (a proto.Message, []byte or string) to topic. The
 // partition is chosen by hashing key; an empty key picks a random partition.
 //
-// Transient errors are retried up to 10 times, 5 seconds apart. It returns
-// an error when data is invalid, when the error cannot succeed on retry
-// (e.g. a message larger than 10MB), when every attempt failed, or when ctx
-// is done (which also stops waiting for a broker that is down).
-func PublishContext(ctx context.Context, broker, topic string, data any, key string) (partition int32, offset int64, err error) {
+// Transient errors are retried up to 10 times, 5 seconds apart (see
+// MaxAttempts). It returns an error when data is invalid, when the error
+// cannot succeed on retry (e.g. a message larger than 10MB), when every
+// attempt failed, or when ctx is done (which also stops waiting for a broker
+// that is down).
+//
+// By default the message is acknowledged by the partition leader only; pass
+// Durable for data that must survive the loss of the leader.
+func PublishContext(ctx context.Context, broker, topic string, data any, key string, opts ...PublishOption) (partition int32, offset int64, err error) {
 	if key == "" {
 		key = strconv.Itoa(int(time.Now().UnixNano()))
 	}
-	return PublishToPartitionContext(ctx, broker, topic, data, -1, key)
+	return PublishToPartitionContext(ctx, broker, topic, data, -1, key, opts...)
 }
 
 // PublishToPartitionContext is like PublishContext but sends data to the given
 // partition, or picks the partition by hashing key when par is -1.
-func PublishToPartitionContext(ctx context.Context, broker, topic string, data any, par int32, key string) (partition int32, offset int64, err error) {
+func PublishToPartitionContext(ctx context.Context, broker, topic string, data any, par int32, key string, opts ...PublishOption) (partition int32, offset int64, err error) {
+	var o publishOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	maxAttempts := publishMaxAttempts
+	if o.attempts > 0 {
+		maxAttempts = o.attempts
+	}
+
 	value, err := encodeValue(data)
 	if err != nil {
 		return -1, -1, err
 	}
 
-	prod, err := getProducer(ctx, broker, par == -1)
+	prod, err := getProducer(ctx, broker, par == -1, o.durable, o.attempts)
 	if err != nil {
 		return -1, -1, err
 	}
@@ -152,7 +232,7 @@ func PublishToPartitionContext(ctx context.Context, broker, topic string, data a
 		if !retriable {
 			return -1, -1, fmt.Errorf("kafka: publish to %s: %w", topic, err)
 		}
-		if attempt >= publishMaxAttempts {
+		if attempt >= maxAttempts {
 			return -1, -1, fmt.Errorf("kafka: publish to %s: giving up after %d attempts: %w", topic, attempt, err)
 		}
 		select {

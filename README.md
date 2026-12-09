@@ -30,9 +30,20 @@ if err != nil {
 ```
 
 - `msg` must be a `proto.Message`, `[]byte` or `string`.
-- One producer is shared per broker (and per mode: hashed / manual partition), created on the first publish. While the broker is unreachable, publishing waits and retries until the producer can be created or `ctx` is done; publishers of other brokers are not blocked.
+- One producer is shared per broker (and per mode: hashed / manual partition, default / `Durable`), created on the first publish. While the broker is unreachable, publishing waits and retries until the producer can be created or `ctx` is done; publishers of other brokers are not blocked.
 - Transient errors are retried up to 10 times, 5 seconds apart, or until `ctx` is done. Errors that cannot succeed on retry (message larger than 10MB, invalid partition, ...) are returned immediately. The returned error wraps the sarama error, so `errors.Is(err, sarama.ErrMessageSizeTooLarge)` and `errors.Is(err, context.DeadlineExceeded)` work.
 - `Publish` and `PublishToPartition` are deprecated: they do the same with no deadline and return `(-1, -1)` instead of an error.
+
+Options, appended after the key:
+
+```go
+// e.g. a form submission in an HTTP handler: must not be lost, answer 503 at once on failure
+_, _, err := kafka.PublishContext(ctx, broker, topic, submission, submission.Id, kafka.Durable(), kafka.MaxAttempts(1))
+```
+
+- `Durable()`: the message is acknowledged once every in-sync replica has it (`acks=all`) and the producer is idempotent, so sarama's internal retries cannot write it twice. Without it, only the partition leader acknowledges the message, which is lost if the leader dies before replicating it. Durable sends are slower (they wait for replication, one request in flight per broker), so keep high-volume topics that can afford a loss on the default. Durable messages use their own producer.
+- `MaxAttempts(n)`: try creating the producer and sending the message at most `n` times. `MaxAttempts(1)` fails fast, which suits request handlers whose client retries; sarama still retries a send internally (up to 10 times, 100ms apart), e.g. during a leader change.
+- Sarama does not take a context while it connects, so the producer is created in the background: a caller whose `ctx` is done returns at once, and the producer, once created, is kept for the next publish.
 
 ### Consume
 

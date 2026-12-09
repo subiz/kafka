@@ -225,7 +225,7 @@ func TestPublishContextBrokerDown(t *testing.T) {
 	t.Cleanup(func() { newSyncProducer, producerRetryDelay = oldNew, oldDelay })
 	broker := fmt.Sprintf("down-%d:9092", fakeBrokerSeq.Add(1))
 
-	// the first caller holds the producer lock while retrying
+	// the first caller keeps retrying to create the producer
 	first := make(chan error, 1)
 	ctx1, cancel1 := context.WithTimeout(context.Background(), 300*time.Millisecond)
 	defer cancel1()
@@ -235,7 +235,7 @@ func TestPublishContextBrokerDown(t *testing.T) {
 	}()
 	waitFor(t, "first producer attempt", func() bool { return created.Load() == 1 })
 
-	// a second caller waiting for the lock must also give up on its own deadline
+	// a second caller must also give up on its own deadline
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancel2()
 	start := time.Now()
@@ -246,5 +246,146 @@ func TestPublishContextBrokerDown(t *testing.T) {
 
 	if err := <-first; !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, sarama.ErrOutOfBrokers) {
 		t.Fatalf("first caller: expect deadline and the connection error, got %v", err)
+	}
+}
+
+func TestDurableProducerConfig(t *testing.T) {
+	for _, hashed := range []bool{true, false} {
+		c := newProducerConfig(hashed, true)
+		if err := c.Validate(); err != nil {
+			t.Fatalf("hashed=%v: durable config is invalid: %v", hashed, err)
+		}
+		if c.Producer.RequiredAcks != sarama.WaitForAll || !c.Producer.Idempotent {
+			t.Fatalf("hashed=%v: expect acks=all and idempotent, got acks=%d idempotent=%v", hashed, c.Producer.RequiredAcks, c.Producer.Idempotent)
+		}
+		c = newProducerConfig(hashed, false)
+		if err := c.Validate(); err != nil {
+			t.Fatalf("hashed=%v: default config is invalid: %v", hashed, err)
+		}
+		if c.Producer.RequiredAcks != sarama.WaitForLocal || c.Producer.Idempotent {
+			t.Fatalf("hashed=%v: the default must stay acks=1, got acks=%d idempotent=%v", hashed, c.Producer.RequiredAcks, c.Producer.Idempotent)
+		}
+	}
+}
+
+func TestPublishDurableUsesOwnProducer(t *testing.T) {
+	prod := &fakeProducer{send: func(int32, *sarama.ProducerMessage) (int32, int64, error) { return 0, 1, nil }}
+	broker := useFakeProducer(t, prod, nil)
+	var mu sync.Mutex
+	var configs []*sarama.Config
+	newSyncProducer = func(_ []string, c *sarama.Config) (sarama.SyncProducer, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		configs = append(configs, c)
+		return prod, nil
+	}
+
+	ctx := context.Background()
+	for range 2 {
+		if _, _, err := PublishContext(ctx, broker, "topic", "x", "k"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := PublishContext(ctx, broker, "topic", "x", "k", Durable()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(configs) != 2 {
+		t.Fatalf("expect one default and one durable producer, got %d producers", len(configs))
+	}
+	if configs[0].Producer.Idempotent || !configs[1].Producer.Idempotent || configs[1].Producer.RequiredAcks != sarama.WaitForAll {
+		t.Fatalf("expect the second producer to be the durable one")
+	}
+}
+
+func TestPublishMaxAttemptsFailsFast(t *testing.T) {
+	prod := &fakeProducer{send: func(int32, *sarama.ProducerMessage) (int32, int64, error) {
+		return -1, -1, sarama.ErrNotLeaderForPartition
+	}}
+	broker := useFakeProducer(t, prod, nil)
+	publishRetryBackoff = time.Hour
+
+	start := time.Now()
+	_, _, err := PublishContext(context.Background(), broker, "topic", "x", "k", MaxAttempts(1))
+	if !errors.Is(err, sarama.ErrNotLeaderForPartition) || time.Since(start) > 2*time.Second {
+		t.Fatalf("expect the send error at once, got %v after %s", err, time.Since(start))
+	}
+	if n := prod.calls.Load(); n != 1 {
+		t.Fatalf("expect 1 attempt, got %d", n)
+	}
+
+	prod.calls.Store(0)
+	publishRetryBackoff = time.Millisecond
+	if _, _, err := PublishContext(context.Background(), broker, "topic", "x", "k", MaxAttempts(3)); err == nil {
+		t.Fatal("expect failure")
+	}
+	if n := prod.calls.Load(); n != 3 {
+		t.Fatalf("expect 3 attempts, got %d", n)
+	}
+}
+
+func TestPublishMaxAttemptsProducerCreation(t *testing.T) {
+	oldNew, oldDelay := newSyncProducer, producerRetryDelay
+	created := &atomic.Int32{}
+	newSyncProducer = func([]string, *sarama.Config) (sarama.SyncProducer, error) {
+		created.Add(1)
+		return nil, sarama.ErrOutOfBrokers
+	}
+	producerRetryDelay = time.Hour
+	t.Cleanup(func() { newSyncProducer, producerRetryDelay = oldNew, oldDelay })
+	broker := fmt.Sprintf("down-%d:9092", fakeBrokerSeq.Add(1))
+
+	start := time.Now()
+	_, _, err := PublishContext(context.Background(), broker, "topic", "x", "k", Durable(), MaxAttempts(1))
+	if !errors.Is(err, sarama.ErrOutOfBrokers) || time.Since(start) > 2*time.Second {
+		t.Fatalf("expect the connection error at once, got %v after %s", err, time.Since(start))
+	}
+	if n := created.Load(); n != 1 {
+		t.Fatalf("expect 1 creation attempt, got %d", n)
+	}
+}
+
+// sarama ignores the context while it dials: the caller must not wait for it,
+// and the producer it eventually creates must be kept for the next publisher.
+func TestPublishContextSlowProducerCreation(t *testing.T) {
+	prod := &fakeProducer{send: func(int32, *sarama.ProducerMessage) (int32, int64, error) { return 0, 5, nil }}
+	broker := useFakeProducer(t, prod, nil)
+	release := make(chan struct{})
+	created := &atomic.Int32{}
+	newSyncProducer = func([]string, *sarama.Config) (sarama.SyncProducer, error) {
+		created.Add(1)
+		<-release
+		return prod, nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, err := PublishContext(ctx, broker, "topic", "x", "k", MaxAttempts(1))
+	if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("expect deadline exceeded quickly, got %v after %s", err, time.Since(start))
+	}
+
+	close(release)
+	if _, offset, err := PublishContext(context.Background(), broker, "topic", "x", "k"); err != nil || offset != 5 {
+		t.Fatalf("expect success, got offset=%d err=%v", offset, err)
+	}
+	if n := created.Load(); n != 1 {
+		t.Fatalf("expect the slow producer to be reused, got %d creations", n)
+	}
+}
+
+// needs the local Kafka of consumer_test.go
+func TestPublishDurableRealBroker(t *testing.T) {
+	topic := SetupConsumerTest()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for i := range 3 {
+		_, offset, err := PublishContext(ctx, testbroker, topic, fmt.Sprintf("msg-%d", i), "k", Durable(), MaxAttempts(1))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if offset != int64(i) {
+			t.Fatalf("expect offset %d, got %d", i, offset)
+		}
 	}
 }

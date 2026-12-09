@@ -35,7 +35,9 @@ func newConsumerConfig() *sarama.Config {
 
 // newProducerConfig returns the config for a sync producer. hashed producers
 // pick the partition from the message key, the others use msg.Partition.
-func newProducerConfig(hashed bool) *sarama.Config {
+// durable producers wait for every in-sync replica (acks=all) and are
+// idempotent, so sarama's internal retries cannot write a message twice.
+func newProducerConfig(hashed, durable bool) *sarama.Config {
 	config := sarama.NewConfig()
 	config.Version = KafkaVersion
 	config.Producer.Return.Successes = true
@@ -46,6 +48,12 @@ func newProducerConfig(hashed bool) *sarama.Config {
 		config.Producer.Partitioner = sarama.NewHashPartitioner
 	} else {
 		config.Producer.Partitioner = sarama.NewManualPartitioner
+	}
+	if durable {
+		config.Producer.RequiredAcks = sarama.WaitForAll
+		config.Producer.Idempotent = true
+		// required by the idempotent producer: retries keep the message order
+		config.Net.MaxOpenRequests = 1
 	}
 	return config
 }
