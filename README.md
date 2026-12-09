@@ -47,12 +47,24 @@ defer consumer.Close()
 Use `ConsumeAsync` to commit yourself, e.g. when the work finishes in another goroutine:
 
 ```go
-consumer, err = kafka.ConsumeAsync(broker, group, topic, func(partition int32, offset int64, data []byte, key string) {
-	go func() {
-		process(data)
-		consumer.Commit(partition, offset)
-	}()
+type job struct {
+	partition int32
+	offset    int64
+	data      []byte
+}
+jobs := make(chan job, 100)
+consumer, err := kafka.ConsumeAsync(broker, group, topic, func(partition int32, offset int64, data []byte, key string) {
+	jobs <- job{partition, offset, data}
 })
+if err != nil {
+	return err
+}
+go func() {
+	for j := range jobs {
+		process(j.data)
+		consumer.Commit(j.partition, j.offset)
+	}
+}()
 ```
 
 Semantics:
@@ -61,7 +73,23 @@ Semantics:
 - Messages with the **same key are handled one by one, in order**. Different keys are handled concurrently.
 - Messages **without a key** have no ordering guarantee; they are spread over 32 parallel lanes per partition.
 - Offsets are committed every 3 seconds, up to the highest offset such that every message before it has been committed with `Commit`.
+- `Commit` never blocks. A commit for a partition that is no longer assigned to this consumer (after a rebalance or `Close`) is dropped, the message will be delivered again.
+- After a rebalance, queued messages of a partition this consumer lost are skipped instead of being handled by two consumers.
+- Partitions added to the topic while running are picked up at the next rebalance.
 - Alerts (via `log.Track`): `slow-kafka` when a handler runs longer than 5 minutes, `kafka-lag` when the group lags more than 50,000 messages on a partition.
+
+### Shutdown
+
+`Close()` stops handling new messages, waits up to 30 seconds for the running handlers to return, commits the handled offsets and leaves the consumer group. Queued messages that have not started are not handled, they will be delivered again. `Close` can be called many times; `CloseAsync()` does the same without waiting.
+
+The package does not catch `SIGINT`/`SIGTERM`. To shut down gracefully, handle the signal in your service and call `Close()`:
+
+```go
+sig := make(chan os.Signal, 1)
+signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+<-sig
+consumer.Close()
+```
 
 ### Kafka version
 
@@ -76,13 +104,13 @@ kafka.KafkaVersion = sarama.V2_8_0_0
 Unit tests (no Kafka needed):
 
 ```sh
-go test -race -run 'Publish|IsRetriable|SplitBrokers|QueueKey' .
+go test -race -run 'Publish|IsRetriable|SplitBrokers|QueueKey|TestConsumer(Commit|Partition|Close)' .
 ```
 
 Integration tests need a Kafka broker in a docker container named `kafka`, listening on `127.0.0.1:9092`. Each test creates its own topic with 8 partitions using [`setuptest.sh`](./setuptest.sh).
 
 ```sh
-go test -v -timeout 25m -run 'TestConsumer' .
+go test -v -timeout 25m -run 'TestConsumer(Normal|CrashingConsumer)' .
 ```
 
 ## Ops notes
